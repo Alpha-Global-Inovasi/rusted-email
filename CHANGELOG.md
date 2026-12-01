@@ -5,6 +5,14 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor version
 may contain breaking changes.
 
+## [Unreleased]
+
+### Fixed
+
+- The SMTP provider no longer logs in when `SMTP_USERNAME` is empty, so it can send through
+  servers that do not offer AUTH, such as Mailpit or a local relay. Before, sending to such
+  a server failed because the client always tried to authenticate.
+
 ## [0.3.0] - 2026-11-27
 
 ### Changed
