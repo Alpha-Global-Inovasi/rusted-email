@@ -22,29 +22,28 @@ impl SmtpProvider {
         from_email: String,
         from_name: String,
     ) -> Result<Self, EmailError> {
-        let creds = Credentials::new(config.username, config.password);
-
-        let transport_builder = if config.use_tls && config.port == 465 {
+        let mut transport_builder = if config.use_tls && config.port == 465 {
             // Implicit TLS (SMTPS): TLS from the first byte, no STARTTLS (port 465)
             AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
                 .map_err(|e| EmailError::ConfigError(e.to_string()))?
                 .port(config.port)
-                .credentials(creds)
-                .authentication(vec![Mechanism::Login, Mechanism::Plain])
         } else if config.use_tls {
             // STARTTLS: connect plain, then upgrade to TLS (port 587)
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
                 .map_err(|e| EmailError::ConfigError(e.to_string()))?
                 .port(config.port)
-                .credentials(creds)
-                .authentication(vec![Mechanism::Login, Mechanism::Plain])
         } else {
             // No TLS: plain text connection
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-                .port(config.port)
-                .credentials(creds)
-                .authentication(vec![Mechanism::Login, Mechanism::Plain])
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host).port(config.port)
         };
+
+        // Servers without AUTH (Mailpit, a local relay) reject a client that insists on
+        // logging in, so only send credentials when a username is configured.
+        if !config.username.is_empty() {
+            transport_builder = transport_builder
+                .credentials(Credentials::new(config.username, config.password))
+                .authentication(vec![Mechanism::Login, Mechanism::Plain]);
+        }
 
         let transport = transport_builder.build();
 
@@ -286,5 +285,77 @@ mod tests {
             build_message("Sender <from@example.com>", req),
             Err(EmailError::ProviderError(_))
         ));
+    }
+
+    /// A one-connection SMTP server that, like Mailpit, does not advertise AUTH.
+    async fn smtp_server_without_auth() -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"220 localhost ESMTP\r\n").await.unwrap();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply: &[u8] = if in_data {
+                    if line != "." {
+                        continue;
+                    }
+                    in_data = false;
+                    b"250 queued\r\n"
+                } else {
+                    match line.get(..4).map(str::to_ascii_uppercase).as_deref() {
+                        Some("EHLO") => b"250-localhost\r\n250 8BITMIME\r\n",
+                        Some("DATA") => {
+                            in_data = true;
+                            b"354 go ahead\r\n"
+                        }
+                        Some("QUIT") => b"221 bye\r\n",
+                        _ => b"250 ok\r\n",
+                    }
+                };
+                if write.write_all(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        port
+    }
+
+    fn plain_smtp(port: u16, username: &str) -> SmtpProvider {
+        let config = SmtpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            username: username.to_string(),
+            password: "secret".to_string(),
+            use_tls: false,
+        };
+        SmtpProvider::new(config, "from@example.com".to_string(), "Sender".to_string()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_without_auth_when_username_is_empty() {
+        let port = smtp_server_without_auth().await;
+
+        let result = plain_smtp(port, "").send(request().build().unwrap()).await;
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn insists_on_auth_when_username_is_set() {
+        let port = smtp_server_without_auth().await;
+
+        let result = plain_smtp(port, "user")
+            .send(request().build().unwrap())
+            .await;
+
+        assert!(
+            matches!(result, Err(EmailError::SmtpError(_))),
+            "{result:?}"
+        );
     }
 }
